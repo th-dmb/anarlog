@@ -937,6 +937,7 @@ enum TabAction {
     Copy,
     ResumeListening,
     Retranscribe,
+    ClearTranscript,
     DeleteRecording,
 }
 
@@ -1960,6 +1961,13 @@ impl TranscriptView {
         if self.audio.is_some() && inactive && !uploads.running(&self.session) {
             items.push((TabAction::Retranscribe, "Re-transcribe", false));
         }
+        if inactive && !uploads.running(&self.session) {
+            items.push((
+                TabAction::ClearTranscript,
+                "Clear transcript",
+                !has_words || self.deleting,
+            ));
+        }
         if self.audio.is_some() {
             items.push((
                 TabAction::DeleteRecording,
@@ -2034,6 +2042,41 @@ impl TranscriptView {
             TabAction::Retranscribe => self.uploads.update(cx, |uploads, cx| {
                 uploads.retranscribe(&runtime, session, cx)
             }),
+            TabAction::ClearTranscript => {
+                if self.deleting {
+                    return;
+                }
+                match TranscriptStore(runtime).clear(session) {
+                    Ok(reply) => {
+                        self.deleting = true;
+                        self.editors.clear();
+                        self.picker = None;
+                        self.find = None;
+                        self.error = None;
+                        cx.spawn(async move |this, cx| {
+                            let result = reply.receive().await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.deleting = false;
+                                match result {
+                                    Ok(()) => {
+                                        this.clear_selection();
+                                        crate::application::toasts::success(
+                                            "Transcript cleared",
+                                            cx,
+                                        );
+                                    }
+                                    Err(error) => {
+                                        crate::application::toasts::error(error.to_string(), cx);
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                    Err(error) => crate::application::toasts::error(error.to_string(), cx),
+                }
+            }
             TabAction::DeleteRecording => self.uploads.update(cx, |uploads, cx| {
                 uploads.delete_recording(&runtime, session, cx)
             }),
@@ -2530,6 +2573,33 @@ mod tests {
         assert!(
             words.contains("there.") && !words.contains("world."),
             "{words}"
+        );
+        futures::executor::block_on(runtime.shutdown()).unwrap();
+    }
+
+    #[gpui::test]
+    fn tab_menu_offers_clear_transcript_when_idle(cx: &mut gpui::TestAppContext) {
+        let (_directory, runtime, view, cx, _) = editing(cx);
+        let clear_item = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                view.tab_menu_items(cx)
+                    .into_iter()
+                    .find(|(action, _, _)| *action == TabAction::ClearTranscript)
+            })
+        };
+        assert_eq!(
+            clear_item(cx),
+            Some((TabAction::ClearTranscript, "Clear transcript", false))
+        );
+        view.update(cx, |view, cx| {
+            view.tab_action(TabAction::ClearTranscript, cx)
+        });
+        settle(cx, &|cx| {
+            view.read_with(cx, |view, _| view.segments.is_empty() && !view.deleting)
+        });
+        assert_eq!(
+            clear_item(cx),
+            Some((TabAction::ClearTranscript, "Clear transcript", true))
         );
         futures::executor::block_on(runtime.shutdown()).unwrap();
     }
