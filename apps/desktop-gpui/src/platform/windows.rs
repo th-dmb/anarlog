@@ -241,6 +241,26 @@ impl WindowIdentity {
     }
 }
 
+/// Applies transparent borderless panel chrome and screen-capture exclusion to floating panels
+/// (`FloatingBarManager.swift`, `content_protected(true)`).
+#[cfg(any(target_os = "macos", test))]
+const FLOATING_PANEL_STYLE_MASK: usize = 1 << 7;
+#[cfg(any(target_os = "macos", test))]
+const NS_WINDOW_SHARING_NONE: usize = 0;
+#[cfg(any(target_os = "macos", test))]
+const FLOATING_PANEL_COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 8);
+
+/// Removes native titled panel chrome/shadow on macOS and excludes the window from screen
+/// capture on macOS and Windows.
+pub fn configure_floating_panel(window: &Window) {
+    #[cfg(target_os = "macos")]
+    macos::configure_floating_panel(window);
+    #[cfg(target_os = "windows")]
+    win32::exclude_from_capture(window);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = window;
+}
+
 /// Hides only the main window like shipping's `AppWindow::Main.hide` (`orderOut:`), leaving
 /// note windows open; the next tray or Dock action brings it back.
 pub fn hide_main(window: &Window, cx: &App) -> Result<()> {
@@ -453,7 +473,8 @@ mod win32 {
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{
-            IsZoomed, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync,
+            IsZoomed, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_RESTORE, SetWindowDisplayAffinity,
+            ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE,
         },
     };
 
@@ -466,6 +487,16 @@ mod win32 {
             return Err(unavailable());
         };
         Ok(HWND(handle.hwnd.get() as *mut _))
+    }
+
+    pub fn exclude_from_capture(window: &Window) {
+        let Ok(native) = hwnd(window) else {
+            return;
+        };
+        // SAFETY: GPUI owns this open HWND on its UI thread.
+        if let Err(error) = unsafe { SetWindowDisplayAffinity(native, WDA_EXCLUDEFROMCAPTURE) } {
+            tracing::warn!(%error, "Could not exclude floating panel from screen capture");
+        }
     }
 
     pub fn show(window: &Window, command: SHOW_WINDOW_CMD) -> Result<()> {
@@ -490,8 +521,17 @@ mod win32 {
 #[cfg(target_os = "macos")]
 mod macos {
     use desktop_runtime::{Result, ServiceError};
-    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    use objc2::{
+        class, msg_send,
+        rc::Retained,
+        runtime::{AnyObject, Bool},
+        sel,
+    };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    use super::{
+        FLOATING_PANEL_COLLECTION_BEHAVIOR, FLOATING_PANEL_STYLE_MASK, NS_WINDOW_SHARING_NONE,
+    };
 
     pub fn ns_window(window: &gpui::Window) -> Result<Retained<AnyObject>> {
         let unavailable = || ServiceError::Unsupported("The native window is unavailable".into());
@@ -504,6 +544,32 @@ mod macos {
         unsafe {
             let native: *mut AnyObject = msg_send![view, window];
             Retained::retain(native).ok_or_else(unavailable)
+        }
+    }
+
+    pub fn configure_floating_panel(window: &gpui::Window) {
+        let Ok(panel) = ns_window(window) else {
+            return;
+        };
+        // SAFETY: GPUI runs on AppKit's main thread and owns this live NSWindow/NSPanel.
+        // Changing `styleMask` removes `NSWindowStyleMaskTitled` (which causes macOS 15+ to paint
+        // a white rounded wrapper around transparent panels) and `setStyleMask:` can reset level.
+        unsafe {
+            let level: isize = msg_send![&*panel, level];
+            let _: () = msg_send![&*panel, setStyleMask: FLOATING_PANEL_STYLE_MASK];
+            let _: () = msg_send![&*panel, setLevel: level];
+            let _: () = msg_send![&*panel, setOpaque: Bool::NO];
+            let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
+            let _: () = msg_send![&*panel, setBackgroundColor: clear];
+            let _: () = msg_send![&*panel, setHasShadow: Bool::NO];
+            let _: () = msg_send![&*panel, setHidesOnDeactivate: Bool::NO];
+            let _: () = msg_send![&*panel, setSharingType: NS_WINDOW_SHARING_NONE];
+            let _: () =
+                msg_send![&*panel, setCollectionBehavior: FLOATING_PANEL_COLLECTION_BEHAVIOR];
+            let is_panel: Bool = msg_send![&*panel, respondsToSelector: sel!(setFloatingPanel:)];
+            if is_panel.as_bool() {
+                let _: () = msg_send![&*panel, setFloatingPanel: Bool::YES];
+            }
         }
     }
 
@@ -846,5 +912,14 @@ mod tests {
         assert_eq!(escape_nsis_arg(OsStr::new(r#"a / "b""#)), r#""a / \"b\"""#);
         assert_eq!(escape_nsis_arg(OsStr::new(r#"a"b"#)), r#"a\"b"#);
         assert_eq!(escape_nsis_arg(OsStr::new("")), r#""""#);
+    }
+
+    #[gpui::test]
+    fn floating_panel_configuration_strips_titled_frame_and_capture(cx: &mut gpui::TestAppContext) {
+        assert_eq!(FLOATING_PANEL_STYLE_MASK & 1, 0);
+        assert_ne!(FLOATING_PANEL_STYLE_MASK & (1 << 7), 0);
+        assert_eq!(NS_WINDOW_SHARING_NONE, 0);
+        let window = cx.add_empty_window();
+        window.update(|window, _| configure_floating_panel(window));
     }
 }

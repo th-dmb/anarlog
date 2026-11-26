@@ -131,7 +131,8 @@ impl MeetingHost {
                 let services = services.clone();
                 let mut subscription = None;
                 let handle = cx
-                    .open_window(options, |_, cx| {
+                    .open_window(options, |window, cx| {
+                        crate::platform::windows::configure_floating_panel(window);
                         let bar = cx.new(|cx| FloatingBar::new(state, cx));
                         subscription = Some(cx.subscribe(&bar, move |_, event, cx| {
                             let FloatingEvent::Stop = event;

@@ -124,7 +124,8 @@ impl QuitOverlay {
             ..Default::default()
         };
         self.0 = cx
-            .open_window(options, |_, cx| {
+            .open_window(options, |window, cx| {
+                crate::platform::windows::configure_floating_panel(window);
                 cx.new(|_| QuitOverlayView {
                     closing: false,
                     shown: 0,
